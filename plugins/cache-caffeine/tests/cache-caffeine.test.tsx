@@ -242,6 +242,8 @@ function world(on: On, submitted: string[], crons: { cron: string; prompt: strin
   })
 }
 
+const ENDED = { answer: 'okay', durationMs: 900, isAborted: false, reason: 'answer' }
+
 // One main-thread turn: its start, one request, its end.
 async function turn(
   $: Engine,
@@ -356,6 +358,27 @@ test("a subagent's turn does not put off the idle stop", async ($, on) => {
   expect((await run($, 'status')).text).toContain('caffeine on')
   await $.turn.start({ text: 'look into it', turnId: 'a1', agentId: 'agent-1' })
   await time.advance(10 * MIN + 5_000)
+  expect((await run($, 'status')).text).toContain('caffeine off')
+})
+
+test('a turn longer than the idle stop does not turn it off; the idle time counts from its end', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { ttl: TTL_1H })
+  world(on, [])
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await run($, 'idle 40m')
+  await run($, 'on')
+  await $.turn.start({ text: 'a long job', turnId: 't1' })
+  await time.advance(30 * MIN)
+  // a subagent's end does not end the main turn
+  await $.turn.start({ text: 'look into it', turnId: 'a1', agentId: 'agent-1' })
+  await $.turn.complete({ ...ENDED, turnId: 'a1', agentId: 'agent-1' } as never)
+  await time.advance(15 * MIN)
+  expect((await run($, 'status')).text).toContain('caffeine on')
+  await $.turn.complete({ ...ENDED, turnId: 't1' } as never)
+  await time.advance(39 * MIN)
+  expect((await run($, 'status')).text).toContain('caffeine on')
+  await time.advance(1 * MIN + 5_000)
   expect((await run($, 'status')).text).toContain('caffeine off')
 })
 

@@ -254,7 +254,8 @@ async function tick($: EngineInterface, c: Caffeine): Promise<void> {
     if (!wasWake) tell($, 'wore off.')
     return
   }
-  if (!c.isForever && !c.armed && now - c.activeAt >= c.idle) {
+  // a long turn is not idle: the time counts from its end
+  if (!c.isBusy && !c.isForever && !c.armed && now - c.activeAt >= c.idle) {
     await switchOn($, c, false)
     tell($, `turned off after ${span(c.idle)} without a turn of your own.`)
     return
@@ -675,7 +676,12 @@ export const register: Register = (on) => {
     return result
   })
 
+  // The main loop alone: a subagent's turn neither holds the pokes nor counts as
+  // the person's own, and its end would not clear `isBusy`.
   on('turn.start', async ($, e, next) => {
+    if (e.agentId !== undefined) {
+      return next(e)
+    }
     c.isBusy = true
     if (c.poke === 'sent' && e.text.includes(c.message)) {
       c.poke = 'running'
@@ -689,6 +695,7 @@ export const register: Register = (on) => {
 
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined) {
+      const now = await $.clock.now()
       c.isBusy = false
       if (c.poke === 'running' && e.turnId === c.pokeTurnId) {
         c.poke = 'none'
@@ -712,6 +719,8 @@ export const register: Register = (on) => {
         } else if (e.usage && !isExempt) {
           c.lastWarm = true
         }
+      } else {
+        c.activeAt = now
       }
       await keep($, c)
       await refresh($, c)

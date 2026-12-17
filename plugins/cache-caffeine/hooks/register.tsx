@@ -687,6 +687,8 @@ export const register: Register = (on) => {
     if (e.agentId !== undefined) {
       return yield* next(e)
     }
+    // a reload of the mod mid-turn missed the turn's start; its end clears this
+    c.isBusy = true
     const at = await $.clock.now()
     const gap = c.lastAt ? at - c.lastAt : 0
     const believed = ttlOf(c)

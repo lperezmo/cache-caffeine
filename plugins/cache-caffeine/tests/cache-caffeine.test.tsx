@@ -337,6 +337,25 @@ test('on, it pokes 48 minutes after the last request on a 1h cache, and not on a
   expect((await run($, 'off')).text).toBe('Caffeine off.')
 })
 
+test('after a reload mid-turn, the next request holds the pokes until the turn ends', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { ttl: TTL_1H })
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await run($, 'on')
+  // no turn.start: the mod loaded after it
+  const step = { turnId: 't1', index: 3, model: 'claude-opus-5-5', messageCount: 9 }
+  for await (const _ of $.turn.step(step as never)) {
+    // nothing streams
+  }
+  await time.advance(50 * MIN)
+  expect(submitted).toEqual([])
+  await $.turn.complete({ ...ENDED, turnId: 't1' } as never)
+  await time.advance(5_000)
+  expect(submitted).toEqual(['poke, just say okay'])
+})
+
 test('a background subagent still running does not hold the pokes', async ($, on) => {
   const time = mock.clock(on, { now: at(9, 0) })
   mock.store(on, { ttl: TTL_1H })

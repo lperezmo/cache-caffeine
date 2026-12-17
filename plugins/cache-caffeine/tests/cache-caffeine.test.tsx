@@ -181,6 +181,8 @@ let stepResult: object | null = null
 // Claude Code's running cost estimate, if a test sets one; each request adds `stepCost`
 let sessionCost: number | undefined
 let stepCost = 0
+// how the next requests fail, if a test says so: thrown, or ended with no response
+let stepFails: 'throws' | 'empty' | null = null
 
 // The engine beneath caffeine: the UI ops, the prompts it submits, the turns.
 function world(on: On, submitted: string[], crons: { cron: string; prompt: string }[] = [], pushed: string[] = []) {
@@ -208,6 +210,7 @@ function world(on: On, submitted: string[], crons: { cron: string; prompt: strin
   on('session.start', ($, e) => ({ cwd: e.cwd }))
   sessionCost = undefined
   stepCost = 0
+  stepFails = null
   on(
     'session.usage',
     () =>
@@ -225,6 +228,10 @@ function world(on: On, submitted: string[], crons: { cron: string; prompt: strin
   // A step handler must be a generator even when it streams nothing.
   // eslint-disable-next-line require-yield
   on('turn.step', async function* ($, e) {
+    if (stepFails === 'throws') throw new Error('overloaded')
+    if (stepFails === 'empty') {
+      return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: null, usage: null } as never
+    }
     if (sessionCost !== undefined) sessionCost += stepCost
     return {
       turnId: e.turnId,
@@ -380,6 +387,79 @@ test('a turn longer than the idle stop does not turn it off; the idle time count
   expect((await run($, 'status')).text).toContain('caffeine on')
   await time.advance(1 * MIN + 5_000)
   expect((await run($, 'status')).text).toContain('caffeine off')
+})
+
+// A main-thread turn whose one request gets no response.
+async function failedTurn($: Engine, id: string, text: string, how: 'throws' | 'empty') {
+  await $.turn.start({ text, turnId: id })
+  stepFails = how
+  try {
+    for await (const _ of $.turn.step({
+      turnId: id,
+      index: 0,
+      model: 'claude-opus-5-5',
+      messageCount: 3,
+    } as never)) {
+      // nothing streams
+    }
+  } catch {
+    // the request failed
+  }
+  stepFails = null
+  await $.turn.complete({ ...ENDED, answer: '', reason: 'error', turnId: id } as never)
+}
+
+for (const how of ['throws', 'empty'] as const) {
+  test(`a failed request (${how}) does not restart the cache clock`, async ($, on) => {
+    const time = mock.clock(on, { now: at(9, 0) })
+    mock.store(on, { ttl: TTL_1H })
+    const submitted: string[] = []
+    world(on, submitted)
+    await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+    await run($, 'on')
+    await turn($, 't1', 'fix the tests')
+    await time.advance(47 * MIN)
+    await failedTurn($, 't2', 'go on', how)
+    await time.advance(1 * MIN + 5_000)
+    expect(submitted).toEqual(['poke, just say okay'])
+  })
+}
+
+test('a failed poke is not counted, and is tried again a few times, not on every tick', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { ttl: TTL_1H })
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await run($, 'on')
+  await turn($, 't1', 'fix the tests')
+  await time.advance(48 * MIN)
+  let failed = 0
+  for (let i = 0; i < 12 * 12 + 12; i++) {
+    await time.advance(5_000)
+    if (submitted.length > failed) await failedTurn($, `p${failed++}`, 'poke, just say okay', 'empty')
+  }
+  expect(submitted.length).toBeGreaterThan(1)
+  expect(submitted.length).toBeLessThan(6)
+  expect((await run($, 'status')).text).not.toContain('1 poke')
+  expect((await run($, 'status')).text).toContain('cache went cold')
+})
+
+test('/clear cancels a booked wake, and turns off the caffeine it lit', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { ttl: TTL_1H })
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await turn($, 't1', 'fix the tests')
+  await run($, '20 min check the build')
+  await time.advance(1_000)
+  expect((await run($, 'status')).text).toContain('caffeine on')
+  await $.session.end({ reason: 'clear', sessionId: 's1' } as never)
+  expect((await run($, 'status')).text).toContain('Wake: none booked')
+  expect((await run($, 'status')).text).toContain('caffeine off')
+  await time.advance(21 * MIN)
+  expect(submitted).toEqual([])
 })
 
 test('the band toggles it, edits the message, and draws what is beneath', async ($, on) => {

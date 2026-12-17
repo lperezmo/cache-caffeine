@@ -53,6 +53,8 @@ type Caffeine = Brew & {
   poke: 'none' | 'sent' | 'running'
   pokeTurnId: string
   sentAt: number
+  // no poke before this: set when one failed, so an outage is not poked every tick
+  retryAt: number
   pokes: number
   // what the pokes cost this session, in input-token equivalents
   spent: number
@@ -270,7 +272,7 @@ async function tick($: EngineInterface, c: Caffeine): Promise<void> {
     return
   }
   const due = nextPokeAt(c.lastAt, everyOf(c))
-  if (due !== null && now >= due) {
+  if (due !== null && now >= due && now >= c.retryAt) {
     poke($, c, now)
   }
 }
@@ -532,6 +534,7 @@ export const register: Register = (on) => {
     poke: 'none',
     pokeTurnId: '',
     sentAt: 0,
+    retryAt: 0,
     pokes: 0,
     spent: 0,
     lastPoke: null,
@@ -645,12 +648,29 @@ export const register: Register = (on) => {
     // writes the cache whatever the TTL
     const isExempt = c.lastAt === 0 || (c.model !== '' && c.model !== e.model)
     if (isExempt && c.poke === 'running') c.isPokeExempt = true
+    const was = { model: c.model, lastAt: c.lastAt, heldBy: c.heldBy }
     c.model = e.model
     c.lastAt = at
     c.heldBy = ''
     void keep($, c)
+    // a request with no response read no cache: its TTL still runs from the one
+    // before (unless a compaction or /clear emptied the cache meanwhile)
+    const undo = () => {
+      if (c.lastAt === at) Object.assign(c, was)
+      void keep($, c)
+    }
     const before = await costNow($)
-    const result = yield* next(e)
+    let result
+    try {
+      result = yield* next(e)
+    } catch (error) {
+      undo()
+      throw error
+    }
+    if (result.stopReason === null && !result.usage && !result.answer) {
+      undo()
+      return result
+    }
     const after = await costNow($)
     if (result.usage) {
       const priced =
@@ -699,7 +719,10 @@ export const register: Register = (on) => {
       c.isBusy = false
       if (c.poke === 'running' && e.turnId === c.pokeTurnId) {
         c.poke = 'none'
-        c.pokes += 1
+        const hasFailed = e.reason !== 'answer' && !e.usage
+        // at most four tries in what is left of the TTL
+        c.retryAt = hasFailed ? now + Math.max(0, ttlOf(c) - everyOf(c)) / 4 : 0
+        if (!hasFailed) c.pokes += 1
         if (e.usage) {
           c.lastPoke = e.usage
           c.spent += equivalents(e.usage, e.usage.model || c.model, ttlOf(c))
@@ -746,7 +769,14 @@ export const register: Register = (on) => {
   })
 
   on('session.end', async ($, e, next) => {
-    if (e.reason === 'clear') await hold($, c, '/clear')
+    if (e.reason === 'clear') {
+      // the wake was for the conversation that just ended
+      if (c.armed) {
+        await disarm($, c)
+        tell($, 'wake cancelled: /clear ended the conversation it was booked for.')
+      }
+      await hold($, c, '/clear')
+    }
     return next(e)
   })
 

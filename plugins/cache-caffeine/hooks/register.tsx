@@ -675,7 +675,12 @@ export const register: Register = (on) => {
     return result
   })
 
+  // The main loop alone: a subagent's turn neither holds the pokes nor counts as
+  // the person's own, and its end would not clear `isBusy`.
   on('turn.start', async ($, e, next) => {
+    if (e.agentId !== undefined) {
+      return next(e)
+    }
     c.isBusy = true
     if (c.poke === 'sent' && e.text.includes(c.message)) {
       c.poke = 'running'

@@ -181,6 +181,10 @@ let stepResult: object | null = null
 // Claude Code's running cost estimate, if a test sets one; each request adds `stepCost`
 let sessionCost: number | undefined
 let stepCost = 0
+// how the next requests fail, if a test says so: thrown, or ended with no response
+// the engine refuses every prompt, if a test says so
+let drops = false
+let stepFails: 'throws' | 'empty' | 'cut short' | null = null
 
 // The engine beneath caffeine: the UI ops, the prompts it submits, the turns.
 function world(on: On, submitted: string[], crons: { cron: string; prompt: string }[] = [], pushed: string[] = []) {
@@ -208,6 +212,8 @@ function world(on: On, submitted: string[], crons: { cron: string; prompt: strin
   on('session.start', ($, e) => ({ cwd: e.cwd }))
   sessionCost = undefined
   stepCost = 0
+  stepFails = null
+  drops = false
   on(
     'session.usage',
     () =>
@@ -216,15 +222,18 @@ function world(on: On, submitted: string[], crons: { cron: string; prompt: strin
   on('session.measure', ($, e) => ({ changed: e.changed }) as never)
   on('prompt.submit', ($, e) => {
     submitted.push(e.text)
-    return { text: e.text }
+    return drops ? { drop: 'stopped' } : { text: e.text }
   })
   on('turn.start', ($, e) => ({ turnId: e.turnId }))
   on('session.compact', ($, e) => ({ messages: e.messages }) as never)
   on('session.end', ($, e) => ({ sessionId: e.sessionId }) as never)
   on('turn.complete', ($, e) => ({ text: e.answer }))
-  // A step handler must be a generator even when it streams nothing.
-  // eslint-disable-next-line require-yield
   on('turn.step', async function* ($, e) {
+    if (stepFails === 'cut short') yield { kind: 'thinking', index: 0, text: 'hm' } as never
+    if (stepFails === 'throws') throw new Error('overloaded')
+    if (stepFails === 'empty' || stepFails === 'cut short') {
+      return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: null, usage: null } as never
+    }
     if (sessionCost !== undefined) sessionCost += stepCost
     return {
       turnId: e.turnId,
@@ -243,6 +252,19 @@ function world(on: On, submitted: string[], crons: { cron: string; prompt: strin
 }
 
 const ENDED = { answer: 'okay', durationMs: 900, isAborted: false, reason: 'answer' }
+
+// `$.store` over a map the test reads and writes itself, as another session would.
+function sharedStore(on: On, kept: Map<string, unknown>) {
+  on('store.get', ($, e) => ({ value: kept.get(e.key) }) as never)
+  on('store.set', ($, e) => {
+    kept.set(e.key, e.value)
+    return { value: undefined } as never
+  })
+  on('store.delete', ($, e) => {
+    kept.delete(e.key)
+    return { value: undefined } as never
+  })
+}
 
 // One main-thread turn: its start, one request, its end.
 async function turn(
@@ -380,6 +402,204 @@ test('a turn longer than the idle stop does not turn it off; the idle time count
   expect((await run($, 'status')).text).toContain('caffeine on')
   await time.advance(1 * MIN + 5_000)
   expect((await run($, 'status')).text).toContain('caffeine off')
+})
+
+// A main-thread turn whose one request gets no response.
+async function failedTurn(
+  $: Engine,
+  id: string,
+  text: string,
+  how: 'throws' | 'empty' | 'cut short',
+  reason = 'error',
+) {
+  await $.turn.start({ text, turnId: id })
+  stepFails = how
+  try {
+    for await (const _ of $.turn.step({
+      turnId: id,
+      index: 0,
+      model: 'claude-opus-5-5',
+      messageCount: 3,
+    } as never)) {
+      // nothing streams
+    }
+  } catch {
+    // the request failed
+  }
+  stepFails = null
+  await $.turn.complete({ ...ENDED, answer: '', reason, turnId: id } as never)
+}
+
+for (const how of ['throws', 'empty'] as const) {
+  test(`a failed request (${how}) does not restart the cache clock`, async ($, on) => {
+    const time = mock.clock(on, { now: at(9, 0) })
+    mock.store(on, { ttl: TTL_1H })
+    const submitted: string[] = []
+    world(on, submitted)
+    await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+    await run($, 'on')
+    await turn($, 't1', 'fix the tests')
+    await time.advance(47 * MIN)
+    await failedTurn($, 't2', 'go on', how)
+    await time.advance(1 * MIN + 5_000)
+    expect(submitted).toEqual(['poke, just say okay'])
+  })
+}
+
+test('a failed poke is not counted, and is tried again every 3 minutes until the cache is cold', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { ttl: TTL_1H })
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await run($, 'on')
+  await turn($, 't1', 'fix the tests')
+  await time.advance(47 * MIN)
+  const tries: number[] = []
+  for (let s = 47 * 60 + 5; s < 65 * 60; s += 5) {
+    await time.advance(5_000)
+    if (submitted.length > tries.length) {
+      tries.push(Math.floor(s / 60))
+      await failedTurn($, `p${s}`, 'poke, just say okay', 'empty')
+      expect((await run($, 'status')).text).not.toMatch(/\d pokes?\b/)
+    }
+  }
+  expect(tries).toEqual([48, 51, 54, 57])
+  expect((await run($, 'status')).text).toContain('cache went cold')
+})
+
+test('a request that succeeds ends the wait after a failed poke', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { ttl: TTL_1H })
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await run($, 'every 1m')
+  await run($, 'on')
+  await turn($, 't1', 'fix the tests')
+  await time.advance(1 * MIN + 5_000)
+  expect(submitted.length).toBe(1)
+  await failedTurn($, 'p1', 'poke, just say okay', 'empty')
+  await turn($, 't2', 'go on')
+  await time.advance(1 * MIN + 5_000)
+  expect(submitted.length).toBe(2)
+})
+
+test('a poke the engine drops is tried again after a wait', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { ttl: TTL_1H })
+  const submitted: string[] = []
+  world(on, submitted)
+  drops = true
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await run($, 'on')
+  await turn($, 't1', 'fix the tests')
+  await time.advance(48 * MIN + 5_000)
+  expect(submitted.length).toBe(1)
+  await time.advance(2 * MIN)
+  expect(submitted.length).toBe(1)
+  await time.advance(1 * MIN + 10_000)
+  expect(submitted.length).toBe(2)
+})
+
+test('/clear cancels a booked wake, and turns off the caffeine it lit', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { ttl: TTL_1H })
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await turn($, 't1', 'fix the tests')
+  await run($, '20 min check the build')
+  await time.advance(1_000)
+  expect((await run($, 'status')).text).toContain('caffeine on')
+  await $.session.end({ reason: 'clear', sessionId: 's1' } as never)
+  expect((await run($, 'status')).text).toContain('Wake: none booked')
+  expect((await run($, 'status')).text).toContain('caffeine off')
+  await time.advance(21 * MIN)
+  expect(submitted).toEqual([])
+})
+
+test('a response cut short still restarted the cache clock', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { ttl: TTL_1H })
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await run($, 'on')
+  await turn($, 't1', 'fix the tests')
+  await run($, 'off')
+  await time.advance(70 * MIN)
+  await run($, 'on')
+  await failedTurn($, 't2', 'go on', 'cut short', 'aborted')
+  await time.advance(48 * MIN + 5_000)
+  expect(submitted).toEqual(['poke, just say okay'])
+})
+
+test('a poke the person stops is not sent again before their next turn', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { ttl: TTL_1H })
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await run($, 'on')
+  await turn($, 't1', 'fix the tests')
+  await time.advance(48 * MIN + 5_000)
+  await failedTurn($, 'p1', 'poke, just say okay', 'empty', 'aborted')
+  expect((await run($, 'status')).text).toContain('poke stopped, waits for your next turn')
+  await time.advance(11 * MIN)
+  expect(submitted.length).toBe(1)
+  await turn($, 't2', 'go on')
+  await time.advance(48 * MIN + 5_000)
+  expect(submitted.length).toBe(2)
+})
+
+test('/resume holds the pokes and stops the wake, but keeps it for its own session', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  const kept = new Map<string, unknown>([['ttl', TTL_1H]])
+  sharedStore(on, kept)
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await run($, 'on')
+  await turn($, 't1', 'fix the tests')
+  await run($, '55 min check the build')
+  await time.advance(1_000)
+  await $.session.end({ reason: 'resume', sessionId: 's1' } as never)
+  expect((await run($, 'status')).text).toContain('waits for your next message after the /resume')
+  expect((await run($, 'status')).text).toContain('Wake: none booked')
+  expect(kept.get('wake')).toMatchObject({ text: 'check the build' })
+  await time.advance(56 * MIN)
+  expect(submitted).toEqual([])
+})
+
+test('/clear stops a wake still being booked', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { ttl: TTL_1H })
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await turn($, 't1', 'fix the tests')
+  await run($, '20 min check the build')
+  await $.session.end({ reason: 'clear', sessionId: 's1' } as never)
+  await time.advance(21 * MIN)
+  expect((await run($, 'status')).text).toContain('Wake: none booked')
+  expect(submitted).toEqual([])
+})
+
+test("/clear leaves another session's kept wake alone", async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  const kept = new Map<string, unknown>([['ttl', TTL_1H]])
+  sharedStore(on, kept)
+  world(on, [])
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await run($, '20 min check the build')
+  await time.advance(1_000)
+  // another session books one, over the same key
+  const other = { session: 'other', at: at(12, 0), label: '', text: 'theirs' }
+  kept.set('wake', other)
+  await $.session.end({ reason: 'clear', sessionId: 's1' } as never)
+  expect((await run($, 'status')).text).toContain('Wake: none booked')
+  expect(kept.get('wake')).toEqual(other)
 })
 
 test('the band toggles it, edits the message, and draws what is beneath', async ($, on) => {

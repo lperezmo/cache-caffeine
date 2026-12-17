@@ -38,10 +38,11 @@ const brew = atom({ plugin: 'cache-caffeine', key: 'brew' } as const, {
   activeAt: 0,
   isAutoDeclined: false,
   isForever: false,
+  isWakeLit: false,
 })
 
-// A booked wake: when it fires, and what it waits out.
-type Armed = { at: number; label: string; text: string }
+// A booked wake: when it fires, what it waits out, and the session it belongs to.
+type Armed = { at: number; label: string; text: string; session: string }
 
 // The booked wake as the store keeps it, so `--resume` finds it again.
 type KeptWake = { session: string; at: number; label: string; text?: string }
@@ -53,6 +54,8 @@ type Caffeine = Brew & {
   poke: 'none' | 'sent' | 'running'
   pokeTurnId: string
   sentAt: number
+  // no poke before this: set when one failed, so an outage is not poked every tick
+  retryAt: number
   pokes: number
   // what the pokes cost this session, in input-token equivalents
   spent: number
@@ -98,8 +101,8 @@ type Caffeine = Brew & {
   isHit: boolean
   // the reset someone said "not now" to; the wake row stays down until it passes
   dismissed: number
-  // caffeine was off when the wake was booked, and comes off with it
-  isWakeLit: boolean
+  // counts the conversations: a /clear starts another, and what was under way for the last one stops
+  talk: number
 }
 
 const MINUTE = 60_000
@@ -152,6 +155,7 @@ async function keep($: EngineInterface, c: Caffeine): Promise<void> {
     activeAt: c.activeAt,
     isAutoDeclined: c.isAutoDeclined,
     isForever: c.isForever,
+    isWakeLit: c.isWakeLit,
   }
   await update($, brew, () => kept).catch(() => undefined)
 }
@@ -189,7 +193,10 @@ function describe(c: Caffeine, now: number): { text: string; color?: string; isD
   if (now - c.lastAt >= ttlOf(c)) {
     return { text: `caffeine on · cache went cold, waits for your next turn${tail}`, color: 'yellow' }
   }
-  const at = nextPokeAt(c.lastAt, everyOf(c))!
+  if (c.retryAt >= c.lastAt + ttlOf(c)) {
+    return { text: `caffeine on · poke stopped, waits for your next turn${tail}`, color: 'yellow' }
+  }
+  const at = Math.max(nextPokeAt(c.lastAt, everyOf(c))!, c.retryAt)
   return { text: `caffeine on · poke at ${clock(at, now)} (in ${span(at - now)})${tail}`, color: 'green' }
 }
 
@@ -235,9 +242,17 @@ async function switchOn($: EngineInterface, c: Caffeine, isOn: boolean, until = 
 function poke($: EngineInterface, c: Caffeine, now: number): void {
   c.poke = 'sent'
   c.sentAt = now
-  void $.prompt.submit({ text: c.message }).catch(() => {
+  const refused = async () => {
+    if (c.poke !== 'sent' || c.sentAt !== now) return
     c.poke = 'none'
-  })
+    c.retryAt = (await $.clock.now()) + retryGap(c)
+  }
+  void $.prompt.submit({ text: c.message }).then((sent) => (sent.drop === undefined ? undefined : refused()), refused)
+}
+
+// Between tries after a failed poke: at most four in what is left of the TTL.
+function retryGap(c: Caffeine): number {
+  return Math.max(0, ttlOf(c) - everyOf(c)) / 4
 }
 
 async function tick($: EngineInterface, c: Caffeine): Promise<void> {
@@ -270,7 +285,7 @@ async function tick($: EngineInterface, c: Caffeine): Promise<void> {
     return
   }
   const due = nextPokeAt(c.lastAt, everyOf(c))
-  if (due !== null && now >= due) {
+  if (due !== null && now >= due && now >= c.retryAt) {
     poke($, c, now)
   }
 }
@@ -321,27 +336,56 @@ function costLines(c: Caffeine): string[] {
 // `--resume` picks it up again.
 
 async function arm($: EngineInterface, c: Caffeine, at: number, label: string, text = ''): Promise<void> {
+  const talk = c.talk
   await disarm($, c)
-  c.armed = { at, label, text }
-  const kept: KeptWake = { session: await sessionKey($), at, label, text }
+  const session = await sessionKey($)
+  if (c.talk !== talk) return
+  const armed: Armed = { at, label, text, session }
+  c.armed = armed
+  const kept: KeptWake = { session, at, label, text }
   await $.store.set('wake', kept).catch(() => undefined)
+  if (c.armed !== armed) {
+    // cancelled while it was being kept
+    if (c.talk !== talk) await forget($, session)
+    return
+  }
   // the cache stays warm until Claude picks the work back up
   if (!c.isOn) {
     await switchOn($, c, true, at)
     c.isWakeLit = true
+    await keep($, c)
   }
   const now = await $.clock.now()
   tell(
     $,
-    `Claude continues at ${clock(at, now)} (in ${span(at - now)})${label ? `, after the ${label} reset` : ''}, told: ${await wakeText($, c.armed)}. Keep this session open.`,
+    `Claude continues at ${clock(at, now)} (in ${span(at - now)})${label ? `, after the ${label} reset` : ''}, told: ${await wakeText($, armed)}. Keep this session open.`,
   )
   $.ui.invalidate('ui.render')
 }
 
-async function disarm($: EngineInterface, c: Caffeine): Promise<boolean> {
+// Drops the kept wake, unless another session has kept its own there since.
+async function forget($: EngineInterface, session: string): Promise<void> {
+  try {
+    const kept = (await $.store.get('wake')) as KeptWake | null | undefined
+    if (kept?.session === session) await $.store.delete('wake')
+  } catch {
+    // nothing kept
+  }
+}
+
+// Runs `fn` once the command's answer is drawn, unless a /clear came first.
+function soon($: EngineInterface, c: Caffeine, fn: () => unknown): void {
+  const talk = c.talk
+  $.clock.after(50, () => {
+    if (c.talk === talk) void fn()
+  })
+}
+
+// `isKept` leaves it in the store, for when its session is resumed.
+async function disarm($: EngineInterface, c: Caffeine, isKept = false): Promise<boolean> {
   const armed = c.armed
   c.armed = null
-  await $.store.delete('wake').catch(() => undefined)
+  if (armed && !isKept) await forget($, armed.session)
   if (c.isWakeLit) {
     await switchOn($, c, false)
   }
@@ -367,11 +411,13 @@ async function wakeText($: EngineInterface, armed: Armed): Promise<string> {
 
 // Sends the wake prompt: the wake is spent.
 async function fire($: EngineInterface, c: Caffeine, armed: Armed): Promise<void> {
+  const talk = c.talk
   c.armed = null
   c.isHit = false
-  await $.store.delete('wake').catch(() => undefined)
+  await forget($, armed.session)
   $.ui.invalidate('ui.render')
   const prompt = `${MARK} ${await wakeText($, armed)}`
+  if (c.talk !== talk) return
   void $.prompt.submit({ text: prompt }).catch(() => undefined)
 }
 
@@ -383,7 +429,7 @@ async function adopt($: EngineInterface, c: Caffeine): Promise<void> {
       return
     }
     if (kept.at > (await $.clock.now())) {
-      c.armed = { at: kept.at, label: kept.label, text: kept.text ?? '' }
+      c.armed = { at: kept.at, label: kept.label, text: kept.text ?? '', session: kept.session }
       $.ui.invalidate('ui.render')
     } else {
       await $.store.delete('wake')
@@ -420,12 +466,12 @@ async function wakeCommand($: EngineInterface, c: Caffeine, args: string): Promi
   switch (arg) {
     case '': {
       if (!blocking(c.limits)) return { text: NO_RESET }
-      $.clock.after(50, () => void armAtReset($, c))
+      soon($, c, () => armAtReset($, c))
       return { text: 'Booking the wake…' }
     }
     case 'off':
     case 'cancel':
-      $.clock.after(50, () => void disarm($, c).then((was) => tell($, was ? 'wake cancelled.' : 'no wake was booked.')))
+      soon($, c, () => disarm($, c).then((was) => tell($, was ? 'wake cancelled.' : 'no wake was booked.')))
       return { text: 'Cancelling the wake…' }
     case 'prompt': {
       if (value.toLowerCase() === 'default') {
@@ -451,7 +497,7 @@ async function wakeCommand($: EngineInterface, c: Caffeine, args: string): Promi
       const wake = parseWake(args, now)
       if (wake === null) return { text: `Not a time I know: ${args}. Try 1 min, in 20 minutes, 14:30 or 3pm.` }
       const { at, text } = wake
-      $.clock.after(50, () => void arm($, c, at, '', text))
+      soon($, c, () => arm($, c, at, '', text))
       return {
         text: `Booking the wake for ${clock(at, now)} (in ${span(at - now)})${text ? `, to say: ${text}` : ''}…`,
       }
@@ -515,6 +561,7 @@ const help = [
 
 async function hold($: EngineInterface, c: Caffeine, by: string): Promise<void> {
   c.lastAt = 0
+  c.retryAt = 0
   c.heldBy = by
   await keep($, c)
   await refresh($, c)
@@ -532,6 +579,7 @@ export const register: Register = (on) => {
     poke: 'none',
     pokeTurnId: '',
     sentAt: 0,
+    retryAt: 0,
     pokes: 0,
     spent: 0,
     lastPoke: null,
@@ -558,6 +606,7 @@ export const register: Register = (on) => {
     armed: null,
     isHit: false,
     dismissed: 0,
+    talk: 0,
     isWakeLit: false,
   }
 
@@ -580,7 +629,7 @@ export const register: Register = (on) => {
     } catch {
       // the first reply brings them
     }
-    $.clock.after(50, () => void adopt($, c))
+    soon($, c, () => adopt($, c))
     $.clock.every(5_000, () => void tick($, c))
     // the countdowns, and the cup cooling
     $.clock.every(30_000, () => {
@@ -645,12 +694,37 @@ export const register: Register = (on) => {
     // writes the cache whatever the TTL
     const isExempt = c.lastAt === 0 || (c.model !== '' && c.model !== e.model)
     if (isExempt && c.poke === 'running') c.isPokeExempt = true
+    const was = { model: c.model, lastAt: c.lastAt, heldBy: c.heldBy }
     c.model = e.model
     c.lastAt = at
     c.heldBy = ''
-    void keep($, c)
+    // a request with no response read no cache: its TTL still runs from the one
+    // before (unless a compaction or /clear emptied the cache meanwhile)
+    const undo = () => {
+      if (c.lastAt === at) Object.assign(c, was)
+      void keep($, c)
+    }
     const before = await costNow($)
-    const result = yield* next(e)
+    // any of a response, even one cut short, means the request read the cache
+    let hasBegun = false
+    let result
+    try {
+      const stream = next(e)
+      for await (const chunk of stream) {
+        if (chunk.kind !== 'engine') hasBegun = true
+        yield chunk
+      }
+      result = await stream.result
+    } catch (error) {
+      if (!hasBegun) undo()
+      throw error
+    }
+    if (!hasBegun && result.stopReason === null && !result.usage && !result.answer) {
+      undo()
+      return result
+    }
+    c.retryAt = 0
+    void keep($, c)
     const after = await costNow($)
     if (result.usage) {
       const priced =
@@ -699,7 +773,10 @@ export const register: Register = (on) => {
       c.isBusy = false
       if (c.poke === 'running' && e.turnId === c.pokeTurnId) {
         c.poke = 'none'
-        c.pokes += 1
+        const hasFailed = e.reason !== 'answer' && !e.usage
+        // one the person stopped is not sent again before their next turn
+        if (hasFailed) c.retryAt = e.reason === 'aborted' ? c.lastAt + ttlOf(c) : now + retryGap(c)
+        if (!hasFailed) c.pokes += 1
         if (e.usage) {
           c.lastPoke = e.usage
           c.spent += equivalents(e.usage, e.usage.model || c.model, ttlOf(c))
@@ -735,7 +812,8 @@ export const register: Register = (on) => {
     return next(e)
   })
 
-  // A compaction or /clear empties the cache: no pokes until the person's next
+  // A compaction or /clear empties the cache, and a /resume brings another
+  // conversation with a cache of its own: no pokes until the person's next
   // request (or the turn carrying on) writes it again.
   on('session.compact', async ($, e, next) => {
     const done = await next(e)
@@ -746,7 +824,16 @@ export const register: Register = (on) => {
   })
 
   on('session.end', async ($, e, next) => {
-    if (e.reason === 'clear') await hold($, c, '/clear')
+    if (e.reason === 'clear' || e.reason === 'resume') {
+      const by = `/${e.reason}`
+      c.talk += 1
+      await hold($, c, by)
+      // the wake was for the conversation that just ended
+      if (c.armed) {
+        await disarm($, c, e.reason === 'resume')
+        tell($, `wake cancelled: ${by} ended the conversation it was booked for.`)
+      }
+    }
     return next(e)
   })
 

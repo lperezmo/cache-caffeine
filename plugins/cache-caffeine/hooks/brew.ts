@@ -27,6 +27,49 @@ export const DEFAULT_IDLE = 8 * hour
 export const LIMIT_LINE = { five_hour: 90, seven_day: 95 } as const
 const LABELS: Record<string, string> = { five_hour: '5h', seven_day: 'weekly' }
 
+// The longest text caffeine keeps or sends: a poke message, a wake's words.
+export const MAX_TEXT = 2000
+
+// The shortest gap `/caffeine every` takes.
+export const MIN_EVERY = 30 * second
+
+// Settings as the store holds them. The store is a file any session (or a
+// stray edit) can write, so each is checked on the way in: a wrong type or a
+// value out of range reads as unset.
+export function asText(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() !== '' ? value.slice(0, MAX_TEXT) : null
+}
+
+const asNumber = (value: unknown): number | null => (typeof value === 'number' && Number.isFinite(value) ? value : null)
+
+export function asEvery(value: unknown): number | null {
+  const ms = asNumber(value)
+  return ms !== null && ms >= MIN_EVERY ? ms : null
+}
+
+export function asIdle(value: unknown): number {
+  const ms = asNumber(value)
+  return ms !== null && ms > 0 ? ms : DEFAULT_IDLE
+}
+
+export function asTtl(value: unknown): number | null {
+  return value === TTL_1H || value === TTL_5M ? value : null
+}
+
+export function asAutoAt(value: unknown): number {
+  const n = asNumber(value)
+  return n !== null && n >= 1000 ? Math.round(n) : 0
+}
+
+// Whether the turn starting with `text` is the prompt caffeine `sent`. The
+// engine may dress a plugin's prompt, so it need not be equal; a message of the
+// person's own that merely quotes it runs longer than this.
+const DRESSING = 200
+
+export function isSent(text: string, sent: string): boolean {
+  return sent !== '' && text.includes(sent) && text.length <= sent.length + DRESSING
+}
+
 // The first window over its line, or null.
 export function overLine(limits: readonly Limit[]): { label: string; percent: number } | null {
   for (const l of limits) {
@@ -221,6 +264,17 @@ export const pokeGuess = (context: number): Usage => ({
   cache_read_input_tokens: context,
   cache_creation_input_tokens: 60,
 })
+
+// How long pokes stay cheaper than letting the cache go cold and writing it
+// again: the pokes one rewrite pays for, times the gap between them. Before
+// the first reply the context is unknown; a typical one stands in.
+const TYPICAL_CONTEXT = 100_000
+
+export function paysOffFor(context: number, model: string, ttl: number, every: number, lastPoke: Usage | null): number {
+  const size = context || TYPICAL_CONTEXT
+  const each = equivalents((context && lastPoke) || pokeGuess(size), model, ttl)
+  return ((size * writeRate(ttl)) / each) * every
+}
 
 // 7.3k, 284k, 1.2M.
 export function sized(n: number): string {

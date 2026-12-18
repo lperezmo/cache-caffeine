@@ -3,16 +3,31 @@ import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 
 import {
+  asKeptWake,
   blocking,
   DEFAULT_TIMER_WAKE,
   DEFAULT_WAKE,
   isNear,
   MARK,
+  MAX_WAKE,
   parseWake,
   parseWhen,
   wakeAfter,
 } from '../hooks/wake'
-import { pokeWasCold, readTiming, warmth } from '../hooks/brew'
+import {
+  asAutoAt,
+  asEvery,
+  asIdle,
+  asText,
+  asTtl,
+  DEFAULT_IDLE,
+  isSent,
+  MAX_TEXT,
+  paysOffFor,
+  pokeWasCold,
+  readTiming,
+  warmth,
+} from '../hooks/brew'
 import {
   clock,
   defaultEvery,
@@ -185,6 +200,8 @@ let stepCost = 0
 // the engine refuses every prompt, if a test says so
 let drops = false
 let stepFails: 'throws' | 'empty' | 'cut short' | null = null
+// the session's id, which its kept wake goes under
+let sessionId = 's1'
 
 // The engine beneath caffeine: the UI ops, the prompts it submits, the turns.
 function world(on: On, submitted: string[], crons: { cron: string; prompt: string }[] = [], pushed: string[] = []) {
@@ -214,6 +231,8 @@ function world(on: On, submitted: string[], crons: { cron: string; prompt: strin
   stepCost = 0
   stepFails = null
   drops = false
+  sessionId = 's1'
+  on('session.id', () => ({ value: sessionId }) as never)
   on(
     'session.usage',
     () =>
@@ -264,6 +283,7 @@ function sharedStore(on: On, kept: Map<string, unknown>) {
     kept.delete(e.key)
     return { value: undefined } as never
   })
+  on('store.keys', () => ({ value: [...kept.keys()] }) as never)
 }
 
 // One main-thread turn: its start, one request, its end.
@@ -567,7 +587,7 @@ test('/resume holds the pokes and stops the wake, but keeps it for its own sessi
   await $.session.end({ reason: 'resume', sessionId: 's1' } as never)
   expect((await run($, 'status')).text).toContain('waits for your next message after the /resume')
   expect((await run($, 'status')).text).toContain('Wake: none booked')
-  expect(kept.get('wake')).toMatchObject({ text: 'check the build' })
+  expect(kept.get('wake:s1')).toMatchObject({ session: 's1', text: 'check the build' })
   await time.advance(56 * MIN)
   expect(submitted).toEqual([])
 })
@@ -594,12 +614,18 @@ test("/clear leaves another session's kept wake alone", async ($, on) => {
   await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
   await run($, '20 min check the build')
   await time.advance(1_000)
-  // another session books one, over the same key
+  expect(kept.get('wake:s1')).toMatchObject({ session: 's1', text: 'check the build' })
+  // another session books one: under its own key, so neither is in the other's way
   const other = { session: 'other', at: at(12, 0), label: '', text: 'theirs' }
-  kept.set('wake', other)
+  kept.set('wake:other', other)
+  await run($, '30 min check it again')
+  await time.advance(1_000)
+  expect(kept.get('wake:s1')).toMatchObject({ text: 'check it again' })
+  expect(kept.get('wake:other')).toEqual(other)
   await $.session.end({ reason: 'clear', sessionId: 's1' } as never)
   expect((await run($, 'status')).text).toContain('Wake: none booked')
-  expect(kept.get('wake')).toEqual(other)
+  expect(kept.has('wake:s1')).toBe(false)
+  expect(kept.get('wake:other')).toEqual(other)
 })
 
 test('the band toggles it, edits the message, and draws what is beneath', async ($, on) => {
@@ -796,8 +822,7 @@ test('near the limit the band offers a wake; a press books it and keeps the cach
 
 test('a booked wake survives a reload of the mod', async ($, on) => {
   const time = mock.clock(on, { now: at(9, 0) })
-  // the test host has no session id, which reads as ''
-  mock.store(on, { wake: { session: '', at: at(12, 0), label: '5h' } })
+  mock.store(on, { 'wake:s1': { session: 's1', at: at(12, 0), label: '5h', text: DEFAULT_WAKE } })
   const submitted: string[] = []
   world(on, submitted)
   await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
@@ -1224,4 +1249,254 @@ test('the band draws the cup: --F before a reply, then the temperature, cooling'
   expect(drawn).toContain('70°F')
   expect(drawn).not.toContain('≋')
   await ui.unmount()
+})
+
+const FULL = (resetsAt: number) =>
+  ({
+    changed: ['rateLimits'],
+    context: { tokens: 1000, max: 200000, percent: 0.5 },
+    rateLimits: [{ kind: 'five_hour', percentUsed: 100, resetsAt: new Date(resetsAt).toISOString() }],
+  }) as never
+
+test('what the store holds is checked before it is used', () => {
+  expect(asText('hello')).toBe('hello')
+  expect(asText('  ')).toBeNull()
+  expect(asText(7)).toBeNull()
+  expect(asText('x'.repeat(MAX_TEXT + 50))?.length).toBe(MAX_TEXT)
+  expect(asEvery(10 * MIN)).toBe(10 * MIN)
+  expect(asEvery(0)).toBeNull()
+  expect(asEvery(5_000)).toBeNull()
+  expect(asEvery('10m')).toBeNull()
+  expect(asEvery(Number.NaN)).toBeNull()
+  expect(asIdle(40 * MIN)).toBe(40 * MIN)
+  expect(asIdle(0)).toBe(DEFAULT_IDLE)
+  expect(asIdle('8h')).toBe(DEFAULT_IDLE)
+  expect(asTtl(TTL_1H)).toBe(TTL_1H)
+  expect(asTtl(TTL_5M)).toBe(TTL_5M)
+  expect(asTtl(1)).toBeNull()
+  expect(asAutoAt(100_000)).toBe(100_000)
+  expect(asAutoAt(-5)).toBe(0)
+  expect(asAutoAt('100k')).toBe(0)
+
+  const now = at(9, 0)
+  const wake = { session: 's1', at: at(12, 0), label: '5h', text: 'go on' }
+  expect(asKeptWake(wake, now)).toEqual({ ...wake, isAuto: false })
+  // one from before a wake kept its words
+  expect(asKeptWake({ session: 's1', at: at(12, 0), label: '' }, now)?.text).toBe('')
+  expect(asKeptWake(null, now)).toBeNull()
+  expect(asKeptWake('wake', now)).toBeNull()
+  expect(asKeptWake({ ...wake, session: '' }, now)).toBeNull()
+  expect(asKeptWake({ ...wake, session: 5 }, now)).toBeNull()
+  expect(asKeptWake({ ...wake, at: '12:00' }, now)).toBeNull()
+  expect(asKeptWake({ ...wake, at: Number.NaN }, now)).toBeNull()
+  expect(asKeptWake({ ...wake, at: now + MAX_WAKE + MIN }, now)).toBeNull()
+  expect(asKeptWake({ ...wake, label: 'monthly' }, now)).toBeNull()
+  expect(asKeptWake({ ...wake, text: { run: 'this' } }, now)).toBeNull()
+  expect(asKeptWake({ ...wake, text: 'x'.repeat(MAX_TEXT + 1) }, now)).toBeNull()
+
+  // the poke itself, dressed or not; never a longer message that quotes it
+  expect(isSent('poke, just say okay', 'poke, just say okay')).toBe(true)
+  expect(isSent('<from plugin="cache-caffeine">poke, just say okay</from>', 'poke, just say okay')).toBe(true)
+  expect(isSent(`what does "poke, just say okay" mean? ${'and more '.repeat(30)}`, 'poke, just say okay')).toBe(false)
+  expect(isSent('anything', '')).toBe(false)
+
+  // a 100k context on a 1h cache: one rewrite pays for about 38 pokes, 48 minutes apart
+  const hours = paysOffFor(100_000, 'claude-opus-5-5', TTL_1H, 48 * MIN, null) / (60 * MIN)
+  expect(hours).toBeGreaterThan(29)
+  expect(hours).toBeLessThan(32)
+  // before the first reply a typical context stands in
+  expect(paysOffFor(0, 'claude-opus-5-5', TTL_1H, 48 * MIN, null)).toBe(
+    paysOffFor(100_000, 'claude-opus-5-5', TTL_1H, 48 * MIN, null),
+  )
+})
+
+test('bad settings in the store read as unset, and no poke goes out every tick', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { ttl: TTL_1H, every: 0, idle: 'never', message: 42, autoAt: 'lots', band: 'yes' })
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await run($, 'on')
+  await turn($, 't1', 'fix the tests')
+  await time.advance(10 * MIN)
+  expect(submitted).toEqual([])
+  const status = (await run($, 'status')).text
+  expect(status).toContain('poke 48m after the last request (auto)')
+  expect(status).toContain('Off by itself after 8h 00m idle')
+  expect(status).toContain('The poke says: poke, just say okay')
+  await time.advance(38 * MIN + 5_000)
+  expect(submitted).toEqual(['poke, just say okay'])
+})
+
+test('a wake too far ahead or with too many words is not booked', async ($, on) => {
+  mock.clock(on, { now: at(9, 0) })
+  mock.store(on)
+  world(on, [])
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  expect((await run($, '99999999999h')).text).toContain('Too far ahead')
+  expect((await run($, 'wake 200 hours')).text).toContain('Too far ahead')
+  expect((await run($, `1 min ${'x'.repeat(MAX_TEXT + 1)}`)).text).toContain('Too long')
+  expect((await run($, `wake prompt ${'x'.repeat(MAX_TEXT + 1)}`)).text).toContain('Too long')
+  expect((await run($, `message ${'x'.repeat(MAX_TEXT + 1)}`)).text).toContain('Too long')
+  expect((await run($, 'status')).text).toContain('Wake: none booked')
+})
+
+test('a wake says what it was booked to say, whatever the wake prompt is set to afterwards', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  const kept = new Map<string, unknown>([['wakePrompt', 'run the tests']])
+  sharedStore(on, kept)
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await run($, '20 min')
+  await time.advance(1_000)
+  expect(kept.get('wake:s1')).toMatchObject({ text: 'run the tests' })
+  // another session, or this one, sets another
+  kept.set('wakePrompt', 'something else entirely')
+  expect((await run($, 'status')).text).toContain('told: run the tests.')
+  await time.advance(21 * MIN)
+  expect(submitted).toEqual([`${MARK} run the tests`])
+})
+
+test('a wake kept under the old shared key moves to its session; dead ones are cleared', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  const kept = new Map<string, unknown>([
+    ['wake', { session: 's1', at: at(12, 0), label: '5h' }],
+    ['wake:gone', { session: 'gone', at: at(8, 0), label: '', text: 'too late' }],
+    ['wake:junk', 'not a wake'],
+    ['wake:open', { session: 'open', at: at(10, 0), label: '', text: 'theirs' }],
+    ['wakePrompt', 'mine'],
+  ])
+  sharedStore(on, kept)
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await time.advance(100)
+  expect((await run($, 'status')).text).toContain('Wake: Claude continues at 12:00')
+  expect([...kept.keys()].sort()).toEqual(['wake:open', 'wake:s1', 'wakePrompt'])
+  // an old one for another session goes under that session's key
+  kept.set('wake', { session: 'other', at: at(13, 0), label: '' })
+  sessionId = 's2'
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await time.advance(100)
+  expect(kept.has('wake')).toBe(false)
+  expect(kept.get('wake:other')).toMatchObject({ session: 'other', at: at(13, 0) })
+})
+
+test('a wake is not sent into another session than the one it was booked in', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  const kept = new Map<string, unknown>()
+  sharedStore(on, kept)
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await run($, '20 min check the build')
+  await time.advance(1_000)
+  sessionId = 's2'
+  await time.advance(21 * MIN)
+  expect(submitted).toEqual([])
+  expect((await run($, 'status')).text).toContain('Wake: none booked')
+  expect(kept.get('wake:s1')).toMatchObject({ text: 'check the build' })
+})
+
+test('a reset time already past books no wake, by itself or by hand', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { wakeAuto: true })
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  for (let i = 0; i < 6; i++) {
+    await $.session.measure(FULL(at(8, 0)))
+    await time.advance(6_000)
+  }
+  expect(submitted).toEqual([])
+  await run($, 'wake')
+  await time.advance(1_000)
+  expect((await run($, 'status')).text).toContain('Wake: none booked')
+  const ui = await $.ui.mount({ plugin: 'cache-caffeine', surface: 'terminal', component: 'AbovePrompt', props: PROPS })
+  expect(JSON.stringify(await ui.drawn())).not.toContain('wake Claude at')
+  await ui.unmount()
+})
+
+test('wake auto books two wakes in a row, then waits for a turn of your own', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { wakeAuto: true })
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await turn($, 't1', 'fix the tests')
+  const wakes = () => submitted.filter((t) => t.startsWith(MARK)).length
+  for (let i = 1; i <= 3; i++) {
+    // the limit hits; the window resets ten minutes on
+    const now = at(9, 0) + (i - 1) * 15 * MIN
+    await $.session.measure(FULL(now + 10 * MIN))
+    await time.advance(100)
+    await time.advance(15 * MIN - 100)
+    expect(wakes()).toBe(Math.min(i, 2))
+    if (i <= 2) await turn($, `w${i}`, submitted.at(-1)!)
+  }
+  expect((await run($, 'status')).text).toContain('Wake auto stopped after 2 wakes')
+  // back at the keyboard: it books again
+  await turn($, 't2', 'go on')
+  await $.session.measure(FULL(at(10, 0)))
+  await time.advance(100)
+  expect((await run($, 'status')).text).toContain('Wake: Claude continues at')
+})
+
+test("a wake's turn does not put off the idle stop", async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { ttl: TTL_1H })
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await run($, 'idle 40m')
+  await run($, 'on')
+  await turn($, 't1', 'fix the tests')
+  await run($, '30 min check the build')
+  await time.advance(30 * MIN + 5_000)
+  expect(submitted).toEqual([`${MARK} check the build`])
+  await turn($, 'w1', submitted[0]!)
+  expect((await run($, 'status')).text).toContain('caffeine on')
+  await time.advance(10 * MIN)
+  expect((await run($, 'status')).text).toContain('caffeine off')
+})
+
+test('a message of your own that quotes the poke is not taken for the poke', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { ttl: TTL_1H })
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await run($, 'idle 60m')
+  await run($, 'on')
+  await turn($, 't1', 'fix the tests')
+  await time.advance(48 * MIN + 5_000)
+  expect(submitted.length).toBe(1)
+  await turn($, 't2', `why does it say "poke, just say okay"? ${'tell me more '.repeat(20)}`)
+  // it counted as a turn of your own: 20 minutes later caffeine is still on, with no poke counted
+  await time.advance(20 * MIN)
+  const status = (await run($, 'status')).text
+  expect(status).toContain('caffeine on')
+  expect(status).not.toContain('1 poke')
+})
+
+test('a wake too far off to be worth the pokes leaves the cache to go cold', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { ttl: TTL_1H })
+  world(on, [])
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await turn($, 't1', 'fix the tests')
+  // a 1h cache pays for about 31 hours of pokes: a wake 2 hours off lights it
+  await run($, '2 hours')
+  await time.advance(1_000)
+  expect((await run($, 'status')).text).toContain('caffeine on')
+  await run($, 'wake off')
+  await time.advance(1_000)
+  expect((await run($, 'status')).text).toContain('caffeine off')
+  // two days off does not, but the wake is booked all the same
+  await run($, '48 hours')
+  await time.advance(1_000)
+  const status = (await run($, 'status')).text
+  expect(status).toContain('caffeine off')
+  expect(status).toContain('Wake: Claude continues at')
 })

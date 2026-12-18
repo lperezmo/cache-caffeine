@@ -2,7 +2,8 @@
 // (0 for never), the last main-thread request, the last non-poke turn, whether
 // the person turned off what auto turned on, whether this run has no idle stop
 // (`/caffeine forever`, cleared when caffeine turns off), and whether a booked
-// wake turned caffeine on, so it comes off with the wake.
+// wake turned caffeine on, so it comes off with the wake, and how many wakes
+// `wake auto` has fired in a row with no turn of the person's own.
 export type Brew = {
   isOn: boolean
   until: number
@@ -11,6 +12,7 @@ export type Brew = {
   isAutoDeclined: boolean
   isForever: boolean
   isWakeLit: boolean
+  autoWakes: number
 }
 
 declare module 'claude-code' {

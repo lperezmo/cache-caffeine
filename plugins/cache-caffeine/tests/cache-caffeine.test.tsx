@@ -202,6 +202,8 @@ let drops = false
 let stepFails: 'throws' | 'empty' | 'cut short' | null = null
 // the session's id, which its kept wake goes under
 let sessionId = 's1'
+// run once, the next time the session's id is asked for
+let whenAsked: (() => Promise<void>) | null = null
 
 // The engine beneath caffeine: the UI ops, the prompts it submits, the turns.
 function world(on: On, submitted: string[], crons: { cron: string; prompt: string }[] = [], pushed: string[] = []) {
@@ -232,7 +234,13 @@ function world(on: On, submitted: string[], crons: { cron: string; prompt: strin
   stepFails = null
   drops = false
   sessionId = 's1'
-  on('session.id', () => ({ value: sessionId }) as never)
+  whenAsked = null
+  on('session.id', async () => {
+    const then = whenAsked
+    whenAsked = null
+    await then?.()
+    return { value: sessionId } as never
+  })
   on(
     'session.usage',
     () =>
@@ -309,6 +317,9 @@ async function turn(
     usage,
   } as never)
 }
+
+// The person sends a prompt: the engine's own call for one typed at the prompt.
+const typed = ($: Engine, text: string) => $.prompt.submit({ text, origin: { kind: 'composer' } } as never)
 
 const run = ($: Engine, args: string) =>
   $.command.run({
@@ -1270,6 +1281,7 @@ test('what the store holds is checked before it is used', () => {
   expect(asEvery(Number.NaN)).toBeNull()
   expect(asIdle(40 * MIN)).toBe(40 * MIN)
   expect(asIdle(0)).toBe(DEFAULT_IDLE)
+  expect(asIdle(500)).toBe(DEFAULT_IDLE)
   expect(asIdle('8h')).toBe(DEFAULT_IDLE)
   expect(asTtl(TTL_1H)).toBe(TTL_1H)
   expect(asTtl(TTL_5M)).toBe(TTL_5M)
@@ -1283,6 +1295,7 @@ test('what the store holds is checked before it is used', () => {
   expect(asKeptWake(wake, now)).toEqual({ ...wake, isAuto: false })
   // one from before a wake kept its words
   expect(asKeptWake({ session: 's1', at: at(12, 0), label: '' }, now)?.text).toBe('')
+  expect(asKeptWake({ ...wake, text: '   ' }, now)?.text).toBe('')
   expect(asKeptWake(null, now)).toBeNull()
   expect(asKeptWake('wake', now)).toBeNull()
   expect(asKeptWake({ ...wake, session: '' }, now)).toBeNull()
@@ -1436,7 +1449,13 @@ test('wake auto books two wakes in a row, then waits for a turn of your own', as
     if (i <= 2) await turn($, `w${i}`, submitted.at(-1)!)
   }
   expect((await run($, 'status')).text).toContain('Wake auto stopped after 2 wakes')
+  // a turn that is not yours (a background task reporting back) changes nothing
+  await turn($, 'n1', '')
+  await $.session.measure(FULL(at(10, 0)))
+  await time.advance(100)
+  expect((await run($, 'status')).text).toContain('Wake: none booked')
   // back at the keyboard: it books again
+  await typed($, 'go on')
   await turn($, 't2', 'go on')
   await $.session.measure(FULL(at(10, 0)))
   await time.advance(100)
@@ -1459,6 +1478,60 @@ test("a wake's turn does not put off the idle stop", async ($, on) => {
   expect((await run($, 'status')).text).toContain('caffeine on')
   await time.advance(10 * MIN)
   expect((await run($, 'status')).text).toContain('caffeine off')
+})
+
+test('a message of your own that reads like the poke is yours all the same', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { ttl: TTL_1H, message: 'continue' })
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await run($, 'idle 60m')
+  await run($, 'on')
+  await turn($, 't1', 'fix the tests')
+  await time.advance(48 * MIN + 5_000)
+  expect(submitted).toEqual(['continue'])
+  // the poke is still waiting for its turn when you type
+  await typed($, 'continue with the refactor')
+  await turn($, 't2', 'continue with the refactor')
+  await time.advance(20 * MIN)
+  const status = (await run($, 'status')).text
+  expect(status).toContain('caffeine on')
+  expect(status).not.toContain('1 poke')
+})
+
+test('with no session id a wake still fires, and nothing is kept for a resume', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  const kept = new Map<string, unknown>()
+  sharedStore(on, kept)
+  const submitted: string[] = []
+  world(on, submitted)
+  sessionId = ''
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await run($, '20 min check the build')
+  await time.advance(1_000)
+  expect([...kept.keys()].filter((k) => k.startsWith('wake'))).toEqual([])
+  await time.advance(20 * MIN)
+  expect(submitted).toEqual([`${MARK} check the build`])
+})
+
+test('a /clear as a wake goes out stops it; an idle stop under a minute is refused', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { wakeAuto: true })
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  expect((await run($, 'idle 0.0001s')).text).toContain('1 minute or more')
+  await $.session.measure(FULL(at(9, 10)))
+  await time.advance(100)
+  expect((await run($, 'status')).text).toContain('Wake: Claude continues at')
+  // the conversation ends while the wake is on its way out
+  whenAsked = async () => {
+    await $.session.end({ reason: 'clear', sessionId: 's1' } as never)
+    sessionId = 's9'
+  }
+  await time.advance(15 * MIN)
+  expect(submitted).toEqual([])
 })
 
 test('a message of your own that quotes the poke is not taken for the poke', async ($, on) => {

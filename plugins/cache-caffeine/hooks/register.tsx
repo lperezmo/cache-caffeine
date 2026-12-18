@@ -17,6 +17,7 @@ import {
   isSent,
   MAX_TEXT,
   MIN_EVERY,
+  MIN_IDLE,
   nextPokeAt,
   overLine,
   parseClock,
@@ -130,9 +131,17 @@ type Caffeine = Brew & {
   wakeTurnId: string
   // said once that `wake auto` stopped booking, until the person's next turn
   isCapTold: boolean
+  // `wake auto` is booking a wake
+  isBooking: boolean
+  // the reset `wake auto` said it could not book for
+  unbookable: number
+  // what the person last sent, until its turn starts: theirs, whatever it says
+  typed: string
 }
 
 const MINUTE = 60_000
+// where a prompt comes from when a person sent it: the prompt box, Remote Control, an SDK host, Slack
+const PERSON = new Set(['composer', 'bridge', 'sdk', 'slack-ping'])
 // `/caffeine warm` alone
 const WARM = 60 * MINUTE
 
@@ -255,10 +264,11 @@ async function refresh($: EngineInterface, c: Caffeine): Promise<void> {
   $.ui.invalidate('ui.render')
 }
 
-async function switchOn($: EngineInterface, c: Caffeine, isOn: boolean, until = 0): Promise<void> {
+// `isWakeLit`: a booked wake turns it on, so it comes off with the wake.
+async function switchOn($: EngineInterface, c: Caffeine, isOn: boolean, until = 0, isWakeLit = false): Promise<void> {
   c.isOn = isOn
   c.until = isOn ? until : 0
-  c.isWakeLit = false
+  c.isWakeLit = isOn && isWakeLit
   c.isForever = false
   if (isOn) {
     c.activeAt = await $.clock.now()
@@ -409,9 +419,9 @@ async function arm(
   // cheaper than writing it again
   const isWorthIt = at - now <= paysOff(c)
   if (!c.isOn && isWorthIt) {
-    await switchOn($, c, true, at)
-    c.isWakeLit = true
-    await keep($, c)
+    // marked the wake's own at once, so a cancel in the meantime turns it off again
+    await switchOn($, c, true, at, true)
+    if (c.armed !== armed) return
   }
   tell(
     $,
@@ -465,20 +475,26 @@ async function fire($: EngineInterface, c: Caffeine, armed: Armed): Promise<void
   c.armed = null
   c.isHit = false
   $.ui.invalidate('ui.render')
-  // only ever into the conversation it was booked for; kept, it waits for its own
-  if ((await sessionKey($)) !== armed.session) return
+  // only ever into the conversation it was booked for; kept, it waits for its
+  // own. An id that cannot be read says nothing: /clear and /resume are caught
+  // by `talk` either way.
+  const session = await sessionKey($)
+  if (c.talk !== talk) return
+  if (session && armed.session && session !== armed.session) {
+    tell($, 'wake not sent: this is no longer the conversation it was booked in.')
+    return
+  }
   await forget($, armed.session)
   if (c.talk !== talk) return
   const prompt = `${MARK} ${armed.text}`
   c.wakeSent = prompt
-  if (armed.isAuto) {
-    c.autoWakes += 1
-    await keep($, c)
-  }
+  if (armed.isAuto) c.autoWakes += 1
   const unsent = () => {
     if (c.wakeSent === prompt) c.wakeSent = ''
   }
+  // nothing awaited between the check above and the prompt going out
   void $.prompt.submit({ text: prompt }).then((sent) => (sent.drop === undefined ? undefined : unsent()), unsent)
+  if (armed.isAuto) await keep($, c)
 }
 
 // The one key every session's wake used to share: whoever it belongs to gets it
@@ -508,7 +524,7 @@ async function adopt($: EngineInterface, c: Caffeine): Promise<void> {
           c.armed = { at: kept.at, label: kept.label, text, session: mine, isAuto: kept.isAuto === true }
           $.ui.invalidate('ui.render')
         }
-      } else {
+      } else if (!c.armed) {
         await $.store.delete(wakeKey(mine))
       }
     }
@@ -536,12 +552,14 @@ async function armAtReset($: EngineInterface, c: Caffeine, isAuto = false): Prom
   }
   const at = wakeAfter(block.resetsAt)
   const now = await $.clock.now()
-  // a reset already past (the figures are stale) would wake at once, and again on each limit signal
+  // a reset already past (the figures are stale) would wake at once, and again on
+  // each limit signal: said once per reset when booking by itself
   if (at <= now || at - now > MAX_WAKE) {
-    if (!isAuto) {
+    if (!isAuto || c.unbookable !== block.resetsAt) {
+      c.unbookable = block.resetsAt
       tell(
         $,
-        'the reset time on record has passed: the next reply brings a new one. /caffeine wake 14:30 picks a time.',
+        `no wake booked: the ${block.label} reset time on record ${at <= now ? 'has passed' : 'is too far ahead'}; the next reply brings a new one. /caffeine wake 14:30 picks a time.`,
       )
     }
     return
@@ -552,6 +570,18 @@ async function armAtReset($: EngineInterface, c: Caffeine, isAuto = false): Prom
 // `wake auto`: books the wake by itself, but not for ever. After a few in a row
 // with no turn of the person's own, nobody is there to want another.
 async function autoWake($: EngineInterface, c: Caffeine): Promise<void> {
+  // one limit hit is seen twice, as figures and as a failed reply: one booking
+  if (c.isBooking) return
+  c.isBooking = true
+  try {
+    await autoWakeOnce($, c)
+  } finally {
+    c.isBooking = false
+  }
+}
+
+async function autoWakeOnce($: EngineInterface, c: Caffeine): Promise<void> {
+  if (c.armed) return
   if (c.autoWakes >= MAX_AUTO_WAKES) {
     if (!c.isCapTold) {
       c.isCapTold = true
@@ -676,7 +706,7 @@ const help = [
   '/caffeine 1 min        wake Claude at a time: in 20 minutes, 2 hours, 14:30, 3pm (also: wake 1 min); wake off cancels',
   '/caffeine 20 min check the build   a wake that tells Claude exactly that',
   '/caffeine wake prompt …  what Claude is told on every wake; wake prompt default goes back',
-  '/caffeine wake auto     book the wake by itself whenever the limit hits (on/off)',
+  '/caffeine wake auto     book the wake by itself whenever the limit hits (on/off); two in a row, then it waits for you',
   '/caffeine status       what it is doing',
 ].join('\n')
 
@@ -733,6 +763,9 @@ export const register: Register = (on) => {
     wakeSent: '',
     wakeTurnId: '',
     isCapTold: false,
+    isBooking: false,
+    unbookable: 0,
+    typed: '',
   }
 
   on('session.start', async ($, e, next) => {
@@ -882,18 +915,19 @@ export const register: Register = (on) => {
       return next(e)
     }
     c.isBusy = true
-    if (c.poke === 'sent' && isSent(e.text, c.message)) {
+    // what the person just sent is theirs, even where it reads like the poke
+    const isTyped = c.typed !== '' && e.text === c.typed
+    if (isTyped) c.typed = ''
+    if (!isTyped && c.poke === 'sent' && isSent(e.text, c.message)) {
       c.poke = 'running'
       c.pokeTurnId = e.turnId
       c.isPokeExempt = false
-    } else if (isSent(e.text, c.wakeSent)) {
+    } else if (!isTyped && isSent(e.text, c.wakeSent)) {
       // a wake is caffeine's turn, not the person's: it does not put off the idle stop
       c.wakeSent = ''
       c.wakeTurnId = e.turnId
     } else {
       c.activeAt = await $.clock.now()
-      c.autoWakes = 0
-      c.isCapTold = false
     }
     return next(e)
   })
@@ -938,9 +972,21 @@ export const register: Register = (on) => {
     return next(e)
   })
 
+  // A prompt the person sent themselves is the one sure sign they are there:
+  // `wake auto` counts its wakes from it. Not a turn that merely is not
+  // caffeine's (a background task reporting back, a schedule, another session).
   on('prompt.submit', async ($, e, next) => {
     if (e.origin.kind !== 'plugin') {
       c.isHit = false
+    }
+    if (PERSON.has(e.origin.kind)) {
+      c.typed = e.text
+      c.activeAt = await $.clock.now()
+      if (c.autoWakes !== 0 || c.isCapTold) {
+        c.autoWakes = 0
+        c.isCapTold = false
+        await keep($, c)
+      }
     }
     return next(e)
   })
@@ -961,6 +1007,7 @@ export const register: Register = (on) => {
       const by = `/${e.reason}`
       c.talk += 1
       c.wakeSent = ''
+      c.typed = ''
       await hold($, c, by)
       // the wake was for the conversation that just ended
       if (c.armed) {
@@ -1082,8 +1129,10 @@ export const register: Register = (on) => {
           return forever($, c, second === 'yes')
         }
         const ms = parseDuration(value)
-        if (ms === null)
-          return { text: `Not a duration I know: ${value || '(none)'}. Try 8h, or off for no end this time.` }
+        if (ms === null || ms < MIN_IDLE)
+          return {
+            text: `Not a duration I know (1 minute or more): ${value || '(none)'}. Try 8h, or off for no end this time.`,
+          }
         c.idle = ms
         await $.store.set('idle', ms)
         return { text: `Caffeine turns itself off after ${span(ms)} without a turn of your own.` }

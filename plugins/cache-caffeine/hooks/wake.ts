@@ -44,7 +44,9 @@ export function asKeptWake(value: unknown, now: number): KeptWake | null {
   if (typeof at !== 'number' || !Number.isFinite(at) || at - now > MAX_WAKE) return null
   if (label !== undefined && label !== '' && !Object.values(LABELS).includes(label as string)) return null
   if (text !== undefined && (typeof text !== 'string' || text.length > MAX_TEXT)) return null
-  return { session, at, label: (label as string) ?? '', text: (text as string) ?? '', isAuto: isAuto === true }
+  // words that are all blank are no words: the default is said instead
+  const said = typeof text === 'string' && text.trim() !== '' ? text : ''
+  return { session, at, label: (label as string) ?? '', text: said, isAuto: isAuto === true }
 }
 
 function window(l: Limit): Block | null {

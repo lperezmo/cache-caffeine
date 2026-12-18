@@ -47,9 +47,12 @@ export function asEvery(value: unknown): number | null {
   return ms !== null && ms >= MIN_EVERY ? ms : null
 }
 
+// The shortest idle stop `/caffeine idle` takes.
+export const MIN_IDLE = minute
+
 export function asIdle(value: unknown): number {
   const ms = asNumber(value)
-  return ms !== null && ms > 0 ? ms : DEFAULT_IDLE
+  return ms !== null && ms >= MIN_IDLE ? ms : DEFAULT_IDLE
 }
 
 export function asTtl(value: unknown): number | null {

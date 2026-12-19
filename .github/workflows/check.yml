@@ -13,10 +13,25 @@ jobs:
     name: bun fmt and lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       # bun fmt and bun lint are canary-only until they reach a stable release.
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: canary
       - run: bun fmt --check .
       - run: bun lint --max-warnings 0 --format github
+
+  test:
+    name: mod tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      # the tests run inside Claude Code itself, in the environment the hooks run in
+      # Pinned, since the tests lean on the host's behaviour: bump it with the mod.
+      # Its install script fetches the native binary, so scripts stay on.
+      - run: npm install --global @anthropic-ai/claude-code@2.1.353
+      - run: claude plugin test plugins/cache-caffeine

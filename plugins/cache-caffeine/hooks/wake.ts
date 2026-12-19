@@ -1,7 +1,7 @@
 // Pure parts of the wake (formerly wakey): the window in the way, when to
 // wake, and what Claude is told.
 
-import { parseClock, parseDuration } from './brew'
+import { MAX_TEXT, parseClock, parseDuration } from './brew'
 import type { Limit } from './brew'
 
 // What a wake is waiting out: the window, how full it is, and when it resets.
@@ -19,6 +19,35 @@ export const DEFAULT_WAKE = 'The usage limit has reset. Pick up where you left o
 export const DEFAULT_TIMER_WAKE = "Time's up. Pick up where you left off."
 
 const minute = 60_000
+
+// The furthest ahead a wake is booked: a weekly window resets within 7 days.
+export const MAX_WAKE = 8 * 24 * 60 * minute
+
+// How many wakes `wake auto` books in a row with no turn of the person's own.
+export const MAX_AUTO_WAKES = 2
+
+// A booked wake as the store keeps it, so `--resume` finds it again: under a
+// key of its session's own, since every session shares the one store.
+export type KeptWake = { session: string; at: number; label: string; text: string; isAuto?: boolean }
+
+const WAKE_KEY = 'wake:'
+export const wakeKey = (session: string) => `${WAKE_KEY}${session}`
+export const isWakeKey = (key: string) => key.startsWith(WAKE_KEY)
+
+// A kept wake read back from the store, or null when it is not one: the store
+// is a file, and what it says becomes a prompt, so nothing is taken on trust.
+// A wake already past is still one (the caller drops it).
+export function asKeptWake(value: unknown, now: number): KeptWake | null {
+  if (typeof value !== 'object' || value === null) return null
+  const { session, at, label, text, isAuto } = value as Record<string, unknown>
+  if (typeof session !== 'string' || session === '') return null
+  if (typeof at !== 'number' || !Number.isFinite(at) || at - now > MAX_WAKE) return null
+  if (label !== undefined && label !== '' && !Object.values(LABELS).includes(label as string)) return null
+  if (text !== undefined && (typeof text !== 'string' || text.length > MAX_TEXT)) return null
+  // words that are all blank are no words: the default is said instead
+  const said = typeof text === 'string' && text.trim() !== '' ? text : ''
+  return { session, at, label: (label as string) ?? '', text: said, isAuto: isAuto === true }
+}
 
 function window(l: Limit): Block | null {
   const resetsAt = l.resetsAt ? Date.parse(l.resetsAt) : Number.NaN

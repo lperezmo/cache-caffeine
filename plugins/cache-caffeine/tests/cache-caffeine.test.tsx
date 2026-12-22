@@ -173,6 +173,10 @@ test('durations, times and the cadence', () => {
   }
   expect(ttlFromCost(1.60608, fable, 'claude-fable-5-2')).toBe(TTL_1H)
   expect(ttlFromCost(1.00608, fable, 'claude-fable-5-2')).toBeNull()
+  // 100k written at 2x ($0.80) and at 1.25x ($0.50) on Opus 5.6, at $4
+  const opus = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 100_000 }
+  expect(ttlFromCost(0.8, opus, 'claude-opus-5-6')).toBe(TTL_1H)
+  expect(ttlFromCost(0.5, opus, 'claude-opus-5-6')).toBeNull()
   // a write small against the read says nothing even at 2x: the x1.1 on the read alone could explain it
   expect(
     ttlFromCost(

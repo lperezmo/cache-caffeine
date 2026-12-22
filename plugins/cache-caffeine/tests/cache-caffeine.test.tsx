@@ -1573,3 +1573,244 @@ test('a wake too far off to be worth the pokes leaves the cache to go cold', asy
   expect(status).toContain('caffeine off')
   expect(status).toContain('Wake: Claude continues at')
 })
+
+const reading = ($: Engine, tokens: number, limits: object[] = []) =>
+  $.session.measure({ changed: ['context'], context: { tokens }, rateLimits: limits } as never)
+
+const COLD = {
+  input_tokens: 10,
+  output_tokens: 3,
+  cache_read_input_tokens: 1_000,
+  cache_creation_input_tokens: 149_000,
+  model: 'some-new-model',
+}
+
+// Auto past 100k tokens, and what the tests of when it holds back look at.
+async function autoWorld($: Engine, on: On, settings: Record<string, unknown> = {}) {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { ttl: TTL_5M, autoAt: 100_000, ...settings })
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  const status = async () => (await run($, 'status')).text
+  // your turn, then the poke it brings, which finds the cache cold
+  const coldPoke = async (id: string) => {
+    await turn($, id, 'hello')
+    const before = submitted.length
+    await time.advance(4 * MIN + 5_000)
+    expect(submitted.length).toBe(before + 1)
+    await turn($, `${id}-poke`, 'poke, just say okay', COLD, COLD)
+    expect(await status()).toContain('caffeine off')
+  }
+  return { time, submitted, status, coldPoke }
+}
+
+test('auto leaves caffeine off after a cold poke, until you set auto again', async ($, on) => {
+  const { time, submitted, status, coldPoke } = await autoWorld($, on)
+  await run($, 'on')
+  await coldPoke('t1')
+  await reading($, 150_000)
+  expect(await status()).toContain('caffeine off')
+  await typed($, 'carry on')
+  await turn($, 't2', 'carry on')
+  await reading($, 160_000)
+  expect(await status()).toContain('caffeine off')
+  await time.advance(10 * MIN)
+  expect(submitted.filter((t) => t === 'poke, just say okay').length).toBe(1)
+
+  await run($, 'auto 100k')
+  await reading($, 160_000)
+  expect(await status()).toContain('caffeine on')
+})
+
+for (const way of ['on', '', 'warm 1h', 'until 18:00', 'forever yes', 'the band'])
+  test(`turning caffeine on by hand (${way || 'alone'}) lets auto back in after a cold poke`, async ($, on) => {
+    const { time, status, coldPoke } = await autoWorld($, on)
+    await run($, 'on')
+    await coldPoke('t1')
+    if (way === 'the band') {
+      const ui = await $.ui.mount({
+        plugin: 'cache-caffeine',
+        surface: 'terminal',
+        component: 'AbovePrompt',
+        props: PROPS,
+      })
+      await ui.press({ key: 'caffeine-toggle' })
+      await ui.unmount()
+    } else await run($, way)
+    expect(await status()).toContain('caffeine on')
+    // off with no word from you or a poke of caffeine's own
+    await run($, 'poke')
+    await time.advance(100)
+    await turn($, 'p2', 'poke, just say okay', COLD, COLD)
+    expect(await status()).toContain('caffeine off')
+    await reading($, 150_000)
+    expect(await status()).toContain('caffeine on')
+
+    // the next cold poke holds it back again, and so does turning it off
+    await coldPoke('t3')
+    await reading($, 150_000)
+    expect(await status()).toContain('caffeine off')
+    await run($, 'on')
+    await run($, 'off')
+    await reading($, 150_000)
+    expect(await status()).toContain('caffeine off')
+  })
+
+test('a poke you asked for that finds the cache cold does not hold auto back', async ($, on) => {
+  const { time, status } = await autoWorld($, on)
+  await turn($, 't1', 'hello')
+  await run($, 'poke')
+  await time.advance(100)
+  await turn($, 'p1', 'poke, just say okay', COLD, COLD)
+  expect(await status()).toContain('The last poke found the cache cold')
+  await reading($, 150_000)
+  expect(await status()).toContain('caffeine on')
+})
+
+for (const reason of ['clear', 'resume'])
+  test(`a cold poke still running at a /${reason} does not hold auto back in the next conversation`, async ($, on) => {
+    const { time, submitted, status } = await autoWorld($, on)
+    await run($, 'on')
+    await turn($, 't1', 'hello')
+    await time.advance(4 * MIN + 5_000)
+    expect(submitted.length).toBe(1)
+    // the conversation ends between the poke's request and the end of its turn
+    await $.turn.start({ text: 'poke, just say okay', turnId: 'p1' })
+    for await (const _ of $.turn.step({
+      turnId: 'p1',
+      index: 0,
+      model: 'claude-opus-5-5',
+      messageCount: 3,
+    } as never)) {
+      // nothing streams
+    }
+    await $.session.end({ reason, sessionId: 's1' } as never)
+    await $.turn.complete({ ...ENDED, turnId: 'p1', usage: COLD } as never)
+    expect(await status()).toContain('caffeine off')
+    await typed($, 'hello again')
+    await turn($, 't2', 'hello again')
+    await reading($, 150_000)
+    expect(await status()).toContain('caffeine on')
+  })
+
+test('auto leaves caffeine off after the idle stop until your next prompt, whatever else runs', async ($, on) => {
+  const { time, submitted, status } = await autoWorld($, on, { ttl: TTL_1H, idle: 60 * MIN, wakeAuto: true })
+  await typed($, 'hello')
+  await turn($, 't1', 'hello')
+  await reading($, 150_000)
+  expect(await status()).toContain('caffeine on')
+  await time.advance(61 * MIN)
+  expect(await status()).toContain('caffeine off')
+  // a usage window moved: nobody is back yet
+  await reading($, 150_000)
+  expect(await status()).toContain('caffeine off')
+
+  // the limit hits: wake auto turns caffeine on for the wait, and off with the wake
+  const full = { kind: 'five_hour', percentUsed: 100, resetsAt: new Date(at(10, 10)).toISOString() }
+  await reading($, 150_000, [full])
+  await time.advance(100)
+  expect(await status()).toContain('caffeine paused')
+  await time.advance(12 * MIN)
+  expect(submitted.at(-1)).toContain(MARK)
+  await turn($, 'w1', submitted.at(-1)!)
+  await reading($, 151_000)
+  expect(await status()).toContain('caffeine off')
+  // a background task reporting back is not you either
+  await turn($, 'n1', '')
+  await reading($, 151_000)
+  expect(await status()).toContain('caffeine off')
+
+  await typed($, 'I am back')
+  await turn($, 't2', 'I am back')
+  await reading($, 151_000)
+  expect(await status()).toContain('caffeine on')
+})
+
+test("a wake's turn that takes the context past auto's line does not turn caffeine on with nobody there", async ($, on) => {
+  const { time, submitted, status } = await autoWorld($, on, { ttl: TTL_1H, idle: 60 * MIN, wakeAuto: true })
+  await typed($, 'hello')
+  await turn($, 't1', 'hello')
+  await reading($, 90_000)
+  // the limit hits 50 minutes on, and wake auto turns caffeine on for the wait
+  await time.advance(50 * MIN)
+  const full = { kind: 'five_hour', percentUsed: 100, resetsAt: new Date(at(10, 10)).toISOString() }
+  await reading($, 90_000, [full])
+  await time.advance(100)
+  expect(await status()).toContain('caffeine paused')
+  await time.advance(22 * MIN)
+  expect(submitted.at(-1)).toContain(MARK)
+  await turn($, 'w1', submitted.at(-1)!)
+  await reading($, 120_000)
+  expect(await status()).toContain('caffeine off')
+})
+
+for (const way of ['warm 30m', 'until 9:30'])
+  test(`once "${way}" runs out auto waits for your next prompt`, async ($, on) => {
+    const { time, status } = await autoWorld($, on, { ttl: TTL_1H })
+    await turn($, 't1', 'hello')
+    await run($, way)
+    await time.advance(31 * MIN)
+    await reading($, 150_000)
+    expect(await status()).toContain('caffeine off')
+    await typed($, 'I am back')
+    await turn($, 't2', 'I am back')
+    await reading($, 151_000)
+    expect(await status()).toContain('caffeine on')
+  })
+
+const begin = ($: Engine, id: string, text: string) => $.turn.start({ text, turnId: id })
+const finish = ($: Engine, id: string) => $.turn.complete({ ...ENDED, turnId: id } as never)
+
+test('"warm" running out in a turn of your own does not make auto wait', async ($, on) => {
+  const { time, status } = await autoWorld($, on, { ttl: TTL_1H })
+  await run($, 'warm 30m')
+  await typed($, 'a long job')
+  await begin($, 't1', 'a long job')
+  await time.advance(31 * MIN)
+  expect(await status()).toContain('caffeine off')
+  await finish($, 't1')
+  await reading($, 150_000)
+  expect(await status()).toContain('caffeine on')
+})
+
+test('"warm" running out with a prompt of yours queued does not make auto wait', async ($, on) => {
+  const { time, status } = await autoWorld($, on, { ttl: TTL_1H })
+  await run($, 'warm 30m')
+  // queued behind a background task's turn, and still queued when that turn ends
+  await begin($, 'n1', 'a task finished')
+  await typed($, 'and now this')
+  await finish($, 'n1')
+  await time.advance(31 * MIN)
+  expect(await status()).toContain('caffeine off')
+  await begin($, 't1', 'and now this')
+  await finish($, 't1')
+  await reading($, 150_000)
+  expect(await status()).toContain('caffeine on')
+})
+
+test('"warm" running out in a turn that is not yours makes auto wait, also after a refused prompt', async ($, on) => {
+  const { time, status } = await autoWorld($, on, { ttl: TTL_1H })
+  await run($, 'warm 30m')
+  drops = true
+  await typed($, 'refused')
+  await begin($, 'n1', 'a task finished')
+  await time.advance(31 * MIN)
+  await finish($, 'n1')
+  await reading($, 150_000)
+  expect(await status()).toContain('caffeine off')
+})
+
+test('auto turns on in a turn of your own longer than the idle stop, not in one that is not yours', async ($, on) => {
+  const { time, status } = await autoWorld($, on, { ttl: TTL_1H, idle: 20 * MIN })
+  await begin($, 'n1', 'a task finished')
+  await time.advance(30 * MIN)
+  await reading($, 150_000)
+  expect(await status()).toContain('caffeine off')
+  await finish($, 'n1')
+  await typed($, 'a long job')
+  await begin($, 't1', 'a long job')
+  await time.advance(30 * MIN)
+  await reading($, 150_000)
+  expect(await status()).toContain('caffeine on')
+})

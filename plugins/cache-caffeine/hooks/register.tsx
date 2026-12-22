@@ -60,6 +60,7 @@ const brew = atom({ plugin: 'cache-caffeine', key: 'brew' } as const, {
   lastAt: 0,
   activeAt: 0,
   isAutoDeclined: false,
+  isAutoWaiting: false,
   isForever: false,
   isWakeLit: false,
   autoWakes: 0,
@@ -72,6 +73,8 @@ type Armed = { at: number; label: string; text: string; session: string; isAuto:
 type Caffeine = Brew & {
   // a main-thread turn is running; its own requests keep the cache warm
   isBusy: boolean
+  // the running turn is the person's own, or they sent a prompt while it ran
+  isOwnTurn: boolean
   // a poke submitted, then running in its own turn
   poke: 'none' | 'sent' | 'running'
   pokeTurnId: string
@@ -102,6 +105,9 @@ type Caffeine = Brew & {
   // the running poke was a first request (after a compaction or on another model),
   // so its write says nothing about the pokes before it
   isPokeExempt: boolean
+  // caffeine sent the poke itself, in this conversation: found cold, it tells auto to leave
+  // caffeine off (one the person asked for, or still running at a /clear or /resume, does not)
+  isPokeOwn: boolean
   // the last time a request found the cache cold, and the gap before it
   coldAt: number
   coldGap: number
@@ -193,6 +199,7 @@ async function keep($: EngineInterface, c: Caffeine): Promise<void> {
     lastAt: c.lastAt,
     activeAt: c.activeAt,
     isAutoDeclined: c.isAutoDeclined,
+    isAutoWaiting: c.isAutoWaiting,
     isForever: c.isForever,
     isWakeLit: c.isWakeLit,
     autoWakes: c.autoWakes,
@@ -270,18 +277,31 @@ async function switchOn($: EngineInterface, c: Caffeine, isOn: boolean, until = 
   c.until = isOn ? until : 0
   c.isWakeLit = isOn && isWakeLit
   c.isForever = false
-  if (isOn) {
-    c.activeAt = await $.clock.now()
-  } else if (c.poke === 'sent') {
+  if (!isOn && c.poke === 'sent') {
     c.poke = 'none'
   }
   await keep($, c)
   await refresh($, c)
 }
 
+// The person turns it on: they are there, and nothing holds auto back any more.
+async function turnOn($: EngineInterface, c: Caffeine, until = 0): Promise<void> {
+  c.activeAt = await $.clock.now()
+  c.isAutoDeclined = false
+  c.isAutoWaiting = false
+  await switchOn($, c, true, until)
+}
+
+// The person turns it off: auto leaves it off.
+async function turnOff($: EngineInterface, c: Caffeine): Promise<void> {
+  c.isAutoDeclined = true
+  await switchOn($, c, false)
+}
+
 // Sends the poke: a prompt of its own, run once the session is idle.
-function poke($: EngineInterface, c: Caffeine, now: number): void {
+function poke($: EngineInterface, c: Caffeine, now: number, isOwn: boolean): void {
   c.poke = 'sent'
+  c.isPokeOwn = isOwn
   c.sentAt = now
   const refused = async () => {
     if (c.poke !== 'sent' || c.sentAt !== now) return
@@ -306,12 +326,15 @@ async function tick($: EngineInterface, c: Caffeine): Promise<void> {
   }
   if (c.until && now >= c.until) {
     const wasWake = c.isWakeLit
+    // in a turn of the person's own they are there: nothing to wait for
+    if (!wasWake && !(c.isBusy && c.isOwnTurn)) c.isAutoWaiting = true
     await switchOn($, c, false)
     if (!wasWake) tell($, 'wore off.')
     return
   }
   // a long turn is not idle: the time counts from its end
   if (!c.isBusy && !c.isForever && !c.armed && now - c.activeAt >= c.idle) {
+    c.isAutoWaiting = true
     await switchOn($, c, false)
     tell($, `turned off after ${span(c.idle)} without a turn of your own.`)
     return
@@ -327,7 +350,7 @@ async function tick($: EngineInterface, c: Caffeine): Promise<void> {
   }
   const due = nextPokeAt(c.lastAt, everyOf(c))
   if (due !== null && now >= due && now >= c.retryAt) {
-    poke($, c, now)
+    poke($, c, now, true)
   }
 }
 
@@ -678,7 +701,7 @@ async function forever($: EngineInterface, c: Caffeine, isSure: boolean): Promis
     }
   }
   if (!c.isOn || c.until) {
-    await switchOn($, c, true)
+    await turnOn($, c)
   }
   c.isForever = true
   await keep($, c)
@@ -725,8 +748,10 @@ export const register: Register = (on) => {
     lastAt: 0,
     activeAt: 0,
     isAutoDeclined: false,
+    isAutoWaiting: false,
     isForever: false,
     isBusy: false,
+    isOwnTurn: false,
     poke: 'none',
     pokeTurnId: '',
     sentAt: 0,
@@ -744,6 +769,7 @@ export const register: Register = (on) => {
     timedTtl: null,
     heldBy: '',
     isPokeExempt: false,
+    isPokeOwn: false,
     coldAt: 0,
     coldGap: 0,
     message: DEFAULT_MESSAGE,
@@ -810,7 +836,10 @@ export const register: Register = (on) => {
     const wasNear = isNear(c.limits)
     c.limits = [...e.rateLimits]
     c.context = e.context?.tokens ?? c.context
-    if (c.autoAt && !c.isOn && !c.isAutoDeclined && c.context >= c.autoAt) {
+    const isHeldBack = c.isAutoDeclined || c.isAutoWaiting
+    const isPastAuto = c.autoAt > 0 && !c.isOn && !isHeldBack && c.context >= c.autoAt
+    // nor with no one there: a usage window moving or a wake's turn is not the person coming back
+    if (isPastAuto && ((c.isBusy && c.isOwnTurn) || (await $.clock.now()) - c.activeAt < c.idle)) {
       await switchOn($, c, true)
       tell($, `on: the context passed ${sized(c.autoAt)} tokens. /caffeine off turns it off for this session.`)
     }
@@ -922,11 +951,16 @@ export const register: Register = (on) => {
       c.poke = 'running'
       c.pokeTurnId = e.turnId
       c.isPokeExempt = false
+      c.isOwnTurn = false
     } else if (!isTyped && isSent(e.text, c.wakeSent)) {
       // a wake is caffeine's turn, not the person's: it does not put off the idle stop
       c.wakeSent = ''
       c.wakeTurnId = e.turnId
+      c.isOwnTurn = false
     } else {
+      if (isTyped) c.isOwnTurn = true
+      // their prompt was queued when `warm` or `until` ran out
+      if (c.isOwnTurn) c.isAutoWaiting = false
       c.activeAt = await $.clock.now()
     }
     return next(e)
@@ -936,6 +970,7 @@ export const register: Register = (on) => {
     if (e.agentId === undefined) {
       const now = await $.clock.now()
       c.isBusy = false
+      c.isOwnTurn = false
       if (c.poke === 'running' && e.turnId === c.pokeTurnId) {
         c.poke = 'none'
         const hasFailed = e.reason !== 'answer' && !e.usage
@@ -953,6 +988,8 @@ export const register: Register = (on) => {
           c.lastWarm = false
           // a poke inside the TTL found it cold: not 1h, unless the poke's own cost says so
           if (!c.isPriced) c.measuredTtl = null
+          // auto would turn it on again at the next measure, for another cold poke
+          if (c.isPokeOwn) c.isAutoDeclined = true
           await switchOn($, c, false)
           tell(
             $,
@@ -973,7 +1010,8 @@ export const register: Register = (on) => {
   })
 
   // A prompt the person sent themselves is the one sure sign they are there:
-  // `wake auto` counts its wakes from it. Not a turn that merely is not
+  // `wake auto` counts its wakes from it, and auto waits for it after caffeine
+  // stopped by itself. Not a turn that merely is not
   // caffeine's (a background task reporting back, a schedule, another session).
   on('prompt.submit', async ($, e, next) => {
     if (e.origin.kind !== 'plugin') {
@@ -981,14 +1019,19 @@ export const register: Register = (on) => {
     }
     if (PERSON.has(e.origin.kind)) {
       c.typed = e.text
+      c.isOwnTurn = true
       c.activeAt = await $.clock.now()
-      if (c.autoWakes !== 0 || c.isCapTold) {
+      if (c.autoWakes !== 0 || c.isCapTold || c.isAutoWaiting) {
         c.autoWakes = 0
         c.isCapTold = false
+        c.isAutoWaiting = false
         await keep($, c)
       }
     }
-    return next(e)
+    const sent = await next(e)
+    // refused: no turn of theirs is coming
+    if (sent.drop !== undefined && !c.isBusy) c.isOwnTurn = false
+    return sent
   })
 
   // A compaction or /clear empties the cache, and a /resume brings another
@@ -1008,6 +1051,8 @@ export const register: Register = (on) => {
       c.talk += 1
       c.wakeSent = ''
       c.typed = ''
+      c.isOwnTurn = false
+      c.isPokeOwn = false
       await hold($, c, by)
       // the wake was for the conversation that just ended
       if (c.armed) {
@@ -1028,37 +1073,35 @@ export const register: Register = (on) => {
       case 'help':
         return { text: help }
       case '':
-        if (c.isOn) c.isAutoDeclined = true
-        await switchOn($, c, !c.isOn)
+        await (c.isOn ? turnOff($, c) : turnOn($, c))
         return {
           text: c.isOn ? `Caffeine on: ${describe(c, now).text.replace(/^caffeine on · /, '')}.` : 'Caffeine off.',
         }
       case 'on':
-        await switchOn($, c, true)
+        await turnOn($, c)
         return {
           text: `Caffeine on until you turn it off, poking ${span(everyOf(c))} after the last request (${ttlLabel(ttlOf(c))} cache).`,
         }
       case 'off':
-        c.isAutoDeclined = true
-        await switchOn($, c, false)
+        await turnOff($, c)
         return { text: 'Caffeine off.' }
       case 'for':
       case 'warm': {
         const ms = value ? parseDuration(value) : WARM
         if (ms === null) return { text: `Not a duration I know: ${value}. Try 2h, 90m or 1h30m.` }
-        await switchOn($, c, true, now + ms)
+        await turnOn($, c, now + ms)
         return { text: `Caffeine on, keeping the cache warm until ${clock(now + ms, now)}.` }
       }
       case 'until': {
         const at = parseClock(value, now)
         if (at === null) return { text: `Not a time I know: ${value || '(none)'}. Try 18:00 or 6pm.` }
-        await switchOn($, c, true, at)
+        await turnOn($, c, at)
         return { text: `Caffeine on, keeping the cache warm until ${clock(at, now)}.` }
       }
       case 'poke':
         if (c.poke !== 'none') return { text: 'A poke is already on its way.' }
         // a prompt submitted from inside this command would wait on the turn it holds
-        $.clock.after(50, () => void $.clock.now().then((t) => poke($, c, t)))
+        $.clock.after(50, () => void $.clock.now().then((t) => poke($, c, t, false)))
         return { text: `Poking: ${c.message}` }
       case 'message':
       case 'say': {
@@ -1086,6 +1129,13 @@ export const register: Register = (on) => {
         if (n === null || (n > 0 && n < 1000)) return { text: `Not a token count I know: ${value}. Try 100k, or off.` }
         c.autoAt = n
         await $.store.set('autoAt', n)
+        // asked for by name, by someone there: no earlier stop holds it back
+        if (n) {
+          c.activeAt = now
+          c.isAutoDeclined = false
+          c.isAutoWaiting = false
+          await keep($, c)
+        }
         return {
           text: n
             ? `Caffeine turns on by itself once the context passes ${sized(n)} tokens (now ${sized(c.context)}).`
@@ -1281,15 +1331,7 @@ export const register: Register = (on) => {
             </Text>
           </Box>
           <Box key="caffeine-buttons" flexDirection="row" columnGap={2} flexShrink={0}>
-            <Button
-              key="caffeine-toggle"
-              plain
-              hotkey="t"
-              onPress={() => {
-                if (c.isOn) c.isAutoDeclined = true
-                void switchOn($, c, !c.isOn)
-              }}
-            >
+            <Button key="caffeine-toggle" plain hotkey="t" onPress={() => void (c.isOn ? turnOff($, c) : turnOn($, c))}>
               {c.isOn ? 'turn off' : 'turn on'}
             </Button>
             <Button key="caffeine-edit" plain dimColor hotkey="e" onPress={() => void editInBand($, c)}>

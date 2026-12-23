@@ -173,6 +173,10 @@ test('durations, times and the cadence', () => {
   }
   expect(ttlFromCost(1.60608, fable, 'claude-fable-5-2')).toBe(TTL_1H)
   expect(ttlFromCost(1.00608, fable, 'claude-fable-5-2')).toBeNull()
+  // 100k written at 2x ($0.80) and at 1.25x ($0.50) on Opus 5.6, at $4
+  const opus = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 100_000 }
+  expect(ttlFromCost(0.8, opus, 'claude-opus-5-6')).toBe(TTL_1H)
+  expect(ttlFromCost(0.5, opus, 'claude-opus-5-6')).toBeNull()
   // a write small against the read says nothing even at 2x: the x1.1 on the read alone could explain it
   expect(
     ttlFromCost(
@@ -758,11 +762,14 @@ test('the wake: windows and times', () => {
 })
 
 test('cost: per-model cache read rates and the poke against a rewrite', () => {
+  expect(readRate('claude-opus-5-6')).toBe(0.05)
   expect(readRate('claude-opus-5-5')).toBe(0.05)
+  expect(readRate('claude-opus-5')).toBe(0.1)
   expect(readRate('claude-fable-5-1')).toBe(0.025)
   expect(readRate('claude-fable-5-2')).toBe(0.025)
   expect(readRate('claude-mythos-5-2')).toBe(0.025)
   expect(readRate('claude-fable-5')).toBe(0.1)
+  expect(readRate('claude-sonnet-5-6')).toBe(0.05)
   expect(readRate('claude-sonnet-5-5')).toBe(0.05)
   expect(readRate('claude-sonnet-5')).toBe(0.1)
   expect(dollars(1_000_000, 'claude-fable-5-2')).toBe('about $8.00')
@@ -777,7 +784,10 @@ test('cost: per-model cache read rates and the poke against a rewrite', () => {
   expect(equivalents(poke, 'claude-opus-5-5', 3_600_000)).toBe(40 + 50 + 5000 + 120)
   expect(sized(284_000)).toBe('284k')
   expect(sized(7300)).toBe('7.3k')
+  expect(dollars(1_000_000, 'claude-opus-5-6')).toBe('about $4.00')
   expect(dollars(1_000_000, 'claude-opus-5-5')).toBe('about $4.00')
+  expect(dollars(1_000_000, 'claude-opus-5')).toBe('about $5.00')
+  expect(dollars(1_000_000, 'claude-sonnet-5-6')).toBe('about $2.00')
   expect(dollars(100, 'claude-opus-5-5')).toBe('under $0.01')
   expect(dollars(100, 'some-other-model')).toBe('')
 })
